@@ -163,85 +163,31 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 			}
 		}()
 
-		start := "-"
 		done := sub.Context().Done()
 
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
+		// sweep up any old pending messages
+		if err := r.claimPending(sub, t, consumerName); err != nil {
+			r.options.logger.Errorf("%s", err)
 
-			// sweep up any old pending messages
-			var pendingCmd *redis.XPendingExtCmd
-
-			err := callWithRetry(func() error {
-				pendingCmd = r.redisClient.XPendingExt(sub.Context(), &redis.XPendingExtArgs{
-					Stream: topic,
-					Group:  groupID,
-					Start:  start,
-					End:    "+",
-					Count:  50,
-				})
-
-				return pendingCmd.Err()
-			}, 2)
-
-			if err != nil && err != redis.Nil {
-				r.options.logger.Errorf("Error finding pending messages %s", err)
-
-				return
-			}
-
-			pend := pendingCmd.Val()
-			if len(pend) == 0 {
-				break
-			}
-
-			pendingIDs := make([]string, len(pend))
-			for i, p := range pend {
-				pendingIDs[i] = p.ID
-			}
-
-			var claimCmd *redis.XMessageSliceCmd
-			err = callWithRetry(func() error {
-				claimCmd = r.redisClient.XClaim(sub.Context(), &redis.XClaimArgs{
-					Stream:   topic,
-					Group:    groupID,
-					Consumer: consumerName,
-					MinIdle:  r.options.pendingIdleTime,
-					Messages: pendingIDs,
-				})
-
-				return claimCmd.Err()
-			}, 2)
-
-			if err != nil {
-				r.options.logger.Errorf("Error claiming message %s", err)
-
-				return
-			}
-
-			msgs := claimCmd.Val()
-			if err := r.processMessages(msgs, sub, t, 2); err != nil {
-				r.options.logger.Errorf("Error reprocessing message %s", err)
-
-				return
-			}
-
-			if len(pendingIDs) < 50 {
-				break
-			}
-
-			start = incrementID(pendingIDs[49])
+			return
 		}
 
+		lastClaim := time.Now()
+
 		for {
 			select {
 			case <-done:
 				return
 			default:
+			}
+
+			if every := r.options.pendingClaimInterval; every > 0 && time.Since(lastClaim) >= every {
+				// messages are still there for the next time if this one fails
+				if err := r.claimPending(sub, t, consumerName); err != nil {
+					r.options.logger.Errorf("%s", err)
+				}
+
+				lastClaim = time.Now()
 			}
 
 			res := r.redisClient.XReadGroup(sub.Context(), &redis.XReadGroupArgs{
@@ -281,11 +227,88 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 	return nil
 }
 
+// claimPending takes over and handles the messages of the group that any
+// consumer has held for longer than the pending idle time.
+func (r *broker) claimPending(sub pubsub.StoppableSubscription, t pubsub.Topic, consumerName string) error {
+	const pageSize = 50
+
+	topic := streamName(t)
+	groupID := sub.Options().Group
+	start := "-"
+
+	for sub.Context().Err() == nil {
+		var pendingCmd *redis.XPendingExtCmd
+
+		err := callWithRetry(func() error {
+			pendingCmd = r.redisClient.XPendingExt(sub.Context(), &redis.XPendingExtArgs{
+				Stream: topic,
+				Group:  groupID,
+				Start:  start,
+				End:    "+",
+				Count:  pageSize,
+			})
+
+			return pendingCmd.Err()
+		}, 2)
+
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return fmt.Errorf("error finding pending messages: %w", err)
+		}
+
+		pend := pendingCmd.Val()
+		if len(pend) == 0 {
+			return nil
+		}
+
+		pendingIDs := make([]string, len(pend))
+		for i, p := range pend {
+			pendingIDs[i] = p.ID
+		}
+
+		var claimCmd *redis.XMessageSliceCmd
+
+		err = callWithRetry(func() error {
+			claimCmd = r.redisClient.XClaim(sub.Context(), &redis.XClaimArgs{
+				Stream:   topic,
+				Group:    groupID,
+				Consumer: consumerName,
+				MinIdle:  r.options.pendingIdleTime,
+				Messages: pendingIDs,
+			})
+
+			return claimCmd.Err()
+		}, 2)
+
+		if err != nil {
+			return fmt.Errorf("error claiming messages: %w", err)
+		}
+
+		if err := r.processMessages(claimCmd.Val(), sub, t, 2); err != nil {
+			return fmt.Errorf("error reprocessing messages: %w", err)
+		}
+
+		if len(pendingIDs) < pageSize {
+			return nil
+		}
+
+		start = incrementID(pendingIDs[pageSize-1])
+	}
+
+	return nil
+}
+
 func (r *broker) processMessages(msgs []redis.XMessage, sub pubsub.StoppableSubscription, t pubsub.Topic, retryLimit int) error {
 	topic := streamName(t)
 	groupID := sub.Options().Group
+	taken := time.Now()
 
-	for _, v := range msgs {
+	for i, v := range msgs {
+		// other consumers may have claimed the rest by now: leave them pending
+		// for the next claim of any of them, this one included
+		if i > 0 && r.options.pendingClaimInterval > 0 && time.Since(taken) >= r.options.pendingIdleTime {
+			return nil
+		}
+
 		vid := v.ID
 		evBytes := v.Values["event"]
 

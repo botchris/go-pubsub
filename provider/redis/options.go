@@ -12,6 +12,7 @@ type options struct {
 	readGroupTimeout       time.Duration
 	readCount              int64
 	pendingIdleTime        time.Duration
+	pendingClaimInterval   time.Duration
 	janitorConsumerTimeout time.Duration
 	janitorFrequency       time.Duration
 	trimDuration           time.Duration
@@ -67,6 +68,25 @@ func WithReadCount(count int64) Option {
 func WithPendingIdleTime(pendingIdleTime time.Duration) Option {
 	return func(opts *options) {
 		opts.pendingIdleTime = pendingIdleTime
+	}
+}
+
+// WithPendingClaimInterval how often a subscription claims the messages that
+// other consumers have held for longer than the pending idle time, besides when
+// it starts. Default: 0, only when it starts.
+//
+// Without it, what a consumer that dies had read waits for another one to start
+// after the pending idle time, which a quick restart does not do, and is lost if
+// the stream is trimmed before. With it, consumers already running take it over.
+//
+// A consumer stops handling what it read once the pending idle time has passed,
+// as others may have claimed it, and leaves the rest for the next claim. Combine
+// it with WithReadCount, so that a read is handled well within that time.
+//
+// Zero and negative values mean only when it starts.
+func WithPendingClaimInterval(interval time.Duration) Option {
+	return func(opts *options) {
+		opts.pendingClaimInterval = interval
 	}
 }
 
