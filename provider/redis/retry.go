@@ -30,8 +30,12 @@ func callWithRetry(f func() error, retries int) error {
 }
 
 func sleepWithJitter(max time.Duration) {
-	// jitter the duration
-	time.Sleep(max * time.Duration(rand.Int63n(200)) / 200)
+	time.Sleep(jitter(max))
+}
+
+// jitter returns a random duration up to the given one.
+func jitter(max time.Duration) time.Duration {
+	return max * time.Duration(rand.Int63n(200)) / 200
 }
 
 func isTimeoutError(err error) bool {

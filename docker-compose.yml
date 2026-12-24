@@ -24,3 +24,7 @@ services:
       - "50000:50000"
     environment:
       - KUBEMQ_HOST=kubemq
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "6379:6379"
