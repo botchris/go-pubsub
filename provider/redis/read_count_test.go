@@ -3,6 +3,8 @@ package redis_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strconv"
 	"sync"
@@ -181,6 +183,62 @@ func TestReadCount_noLimitValues(t *testing.T) {
 	}
 }
 
+// A consumer that starts claims the messages others have held for longer than
+// the pending idle time, taking them for lost. One that reads more than it can
+// handle in that time gets them handled twice whenever another one joins.
+func TestReadCount_joiningConsumer(t *testing.T) {
+	const (
+		messages = 200
+		delay    = 5 * time.Millisecond
+		idle     = 300 * time.Millisecond
+	)
+
+	for name, tc := range map[string]struct {
+		count int64
+		twice bool
+	}{
+		"GIVEN a consumer with no limit, holding messages for longer than the idle time": {count: 0, twice: true},
+		"GIVEN a consumer that handles what it reads well within the idle time":          {count: 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			queue := newBacklog(ctx, t, messages, "group")
+			first, second := &recorder{delay: delay}, &recorder{delay: delay}
+			options := []redisb.Option{redisb.WithReadCount(tc.count), redisb.WithPendingIdleTime(idle)}
+
+			queue.subscribe(ctx, t, "group", first, options...)
+
+			t.Run("WHEN another one joins after that time", func(t *testing.T) {
+				time.Sleep(idle + 100*time.Millisecond)
+				queue.subscribe(ctx, t, "group", second, options...)
+
+				require.Eventually(t, func() bool {
+					return len(merge(first, second)) == messages && queue.pending(ctx, t, "group") == 0
+				}, 10*time.Second, 5*time.Millisecond)
+
+				time.Sleep(idle)
+
+				handled := first.total() + second.total()
+				t.Logf("%d messages handled %d times", messages, handled)
+
+				if tc.twice {
+					t.Run("THEN messages the first still holds are handled twice", func(t *testing.T) {
+						require.Greater(t, handled, messages)
+					})
+
+					return
+				}
+
+				t.Run("THEN each message is handled once", func(t *testing.T) {
+					requireEachTimes(t, 1, messages, first, second)
+				})
+			})
+		})
+	}
+}
+
 // backlog is a topic of its own for each test in a real redis, at REDIS_ADDR
 // or localhost:6379. The in-memory one is no use here: its XCLAIM ignores the
 // minimum idle time, so a consumer that joins steals what others work on.
@@ -193,7 +251,7 @@ type backlog struct {
 
 // newBacklog leaves messages waiting for the given groups, which have no
 // consumers yet.
-func newBacklog(ctx context.Context, t *testing.T, messages int, groups ...string) *backlog {
+func newBacklog(ctx context.Context, t testing.TB, messages int, groups ...string) *backlog {
 	t.Helper()
 
 	addr := os.Getenv("REDIS_ADDR")
@@ -229,7 +287,7 @@ func newBacklog(ctx context.Context, t *testing.T, messages int, groups ...strin
 }
 
 // subscribe joins a group from a broker of its own, as another process would.
-func (b *backlog) subscribe(ctx context.Context, t *testing.T, group string, c *recorder, option ...redisb.Option) {
+func (b *backlog) subscribe(ctx context.Context, t testing.TB, group string, c *recorder, option ...redisb.Option) {
 	t.Helper()
 
 	broker, err := redisb.NewBroker(ctx, append(option, redisb.WithAddress(b.addr))...)
@@ -240,7 +298,7 @@ func (b *backlog) subscribe(ctx context.Context, t *testing.T, group string, c *
 }
 
 // pending is how many messages a group has read and not acknowledged yet.
-func (b *backlog) pending(ctx context.Context, t *testing.T, group string) int64 {
+func (b *backlog) pending(ctx context.Context, t testing.TB, group string) int64 {
 	t.Helper()
 
 	pending, err := b.client.XPending(ctx, b.stream, group).Result()
@@ -251,7 +309,7 @@ func (b *backlog) pending(ctx context.Context, t *testing.T, group string) int64
 
 // mostHeld is how many messages the busiest consumer of a group has read and
 // not acknowledged yet.
-func (b *backlog) mostHeld(ctx context.Context, t *testing.T, group string) int64 {
+func (b *backlog) mostHeld(ctx context.Context, t testing.TB, group string) int64 {
 	t.Helper()
 
 	consumers, err := b.client.XInfoConsumers(ctx, b.stream, group).Result()
@@ -330,7 +388,7 @@ func merge(consumers ...*recorder) map[string]int {
 	return all
 }
 
-func requireEachTimes(t *testing.T, times, messages int, consumers ...*recorder) {
+func requireEachTimes(t testing.TB, times, messages int, consumers ...*recorder) {
 	t.Helper()
 
 	all := merge(consumers...)
@@ -338,5 +396,118 @@ func requireEachTimes(t *testing.T, times, messages int, consumers ...*recorder)
 
 	for m, n := range all {
 		require.Equal(t, times, n, "message %s", m)
+	}
+}
+
+// remote is an address that forwards to the given one, taking the given time
+// longer to deliver each request, as a server in another host would.
+func remote(b *testing.B, addr string, latency time.Duration) string {
+	b.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(b, err)
+
+	b.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			go forward(client, addr, latency)
+		}
+	}()
+
+	return listener.Addr().String()
+}
+
+func forward(client net.Conn, addr string, latency time.Duration) {
+	defer func() { _ = client.Close() }()
+
+	server, err := net.Dial("tcp", addr)
+	if err != nil {
+		return
+	}
+
+	defer func() { _ = server.Close() }()
+
+	go func() {
+		_, _ = io.Copy(client, server)
+		_ = client.Close()
+	}()
+
+	buf := make([]byte, 64*1024)
+
+	for {
+		n, err := client.Read(buf)
+		if err != nil {
+			return
+		}
+
+		time.Sleep(latency)
+
+		if _, err := server.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+// BenchmarkReadCount drains a backlog with one consumer, helped by three more
+// that join shortly after, for several read counts. Redis is a millisecond
+// away and each message takes a few more, as one call to another service.
+//
+//	go test -run=^$ -bench=ReadCount -benchtime=1x ./provider/redis
+//
+// It reports how long the backlog takes, the share of the busiest consumer
+// (25 % is a perfect split) and the most messages a consumer held.
+func BenchmarkReadCount(b *testing.B) {
+	const (
+		messages = 2200
+		latency  = time.Millisecond
+		delay    = 5 * time.Millisecond
+	)
+
+	for _, count := range []int64{1, 10, 50, 100, 250, 500, 1000, 0} {
+		b.Run(fmt.Sprintf("count=%d", count), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+
+				queue := newBacklog(ctx, b, messages, "group")
+				queue.addr = remote(b, queue.addr, latency)
+				consumers := []*recorder{{delay: delay}, {delay: delay}, {delay: delay}, {delay: delay}}
+				start := time.Now()
+
+				queue.subscribe(ctx, b, "group", consumers[0], redisb.WithReadCount(count))
+				time.Sleep(100 * time.Millisecond)
+
+				for _, c := range consumers[1:] {
+					queue.subscribe(ctx, b, "group", c, redisb.WithReadCount(count))
+				}
+
+				held := int64(0)
+
+				for sum(consumers) < messages && ctx.Err() == nil {
+					held = max(held, queue.mostHeld(ctx, b, "group"))
+
+					time.Sleep(5 * time.Millisecond)
+				}
+
+				require.NoError(b, ctx.Err())
+
+				busiest := 0
+				for _, c := range consumers {
+					busiest = max(busiest, c.total())
+				}
+
+				b.ReportMetric(time.Since(start).Seconds(), "s/backlog")
+				b.ReportMetric(100*float64(busiest)/messages, "%busiest")
+				b.ReportMetric(float64(held), "held")
+				b.ReportMetric(0, "ns/op")
+
+				cancel()
+			}
+		})
 	}
 }
