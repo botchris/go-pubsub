@@ -10,6 +10,7 @@ type options struct {
 	logger                 Logger
 	deliverTimeout         time.Duration
 	readGroupTimeout       time.Duration
+	readCount              int64
 	pendingIdleTime        time.Duration
 	janitorConsumerTimeout time.Duration
 	janitorFrequency       time.Duration
@@ -42,6 +43,22 @@ func WithDeliverTimeout(to time.Duration) Option {
 func WithReadGroupTimeout(readGroupTimeout time.Duration) Option {
 	return func(opts *options) {
 		opts.readGroupTimeout = readGroupTimeout
+	}
+}
+
+// WithReadCount sets the maximum number of messages a subscription takes from
+// its stream on each read. Default: 0, no limit.
+//
+// A message read by a consumer is no longer available to the others of its
+// group. Without a limit, the first consumer to read takes everything that is
+// waiting, holds it in memory, and leaves nothing to the consumers that join
+// later. Messages are delivered one by one, so a low count costs one more
+// round trip to redis every count messages.
+//
+// Zero and negative values mean no limit.
+func WithReadCount(count int64) Option {
+	return func(opts *options) {
+		opts.readCount = count
 	}
 }
 

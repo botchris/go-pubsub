@@ -248,6 +248,7 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 				Group:    groupID,
 				Consumer: consumerName,
 				Streams:  []string{topic, ">"},
+				Count:    r.options.readCount,
 				Block:    r.options.readGroupTimeout,
 			})
 
