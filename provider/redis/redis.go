@@ -134,17 +134,14 @@ func (r *broker) Shutdown(_ context.Context) error {
 
 func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error {
 	topic := streamName(t)
-	lastRead := "$"
 	groupID := sub.Options().Group
 
-	cErr := callWithRetry(func() error {
-		return r.redisClient.XGroupCreateMkStream(sub.Context(), topic, groupID, lastRead).Err()
-	}, 2)
+	// where the group starts again if redis loses it: IDs are timestamps, so
+	// nothing published from now on is skipped
+	position := strconv.FormatInt(time.Now().UnixMilli(), 10)
 
-	if cErr != nil {
-		if !strings.HasPrefix(cErr.Error(), "BUSYGROUP") {
-			return cErr
-		}
+	if err := r.createGroup(sub.Context(), topic, groupID, "$"); err != nil {
+		return err
 	}
 
 	consumerName := uuid.New()
@@ -165,14 +162,8 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 
 		done := sub.Context().Done()
 
-		// sweep up any old pending messages
-		if err := r.claimPending(sub, t, consumerName); err != nil {
-			r.options.logger.Errorf("%s", err)
-
-			return
-		}
-
-		lastClaim := time.Now()
+		claimed := false
+		lastClaim := time.Time{}
 
 		for {
 			select {
@@ -181,13 +172,18 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 			default:
 			}
 
-			if every := r.options.pendingClaimInterval; every > 0 && time.Since(lastClaim) >= every {
-				// messages are still there for the next time if this one fails
-				if err := r.claimPending(sub, t, consumerName); err != nil {
-					r.options.logger.Errorf("%s", err)
-				}
+			every := r.options.pendingClaimInterval
 
-				lastClaim = time.Now()
+			// sweep up any old pending messages, when starting and then
+			// periodically if asked to
+			if !claimed || (every > 0 && time.Since(lastClaim) >= every) {
+				if err := r.claimPending(sub, t, consumerName); err != nil {
+					r.options.logger.Errorf("Error claiming pending messages from stream %s: %s", topic, err)
+					r.awaitRedis(sub.Context(), topic, groupID, position)
+				} else {
+					claimed = true
+					lastClaim = time.Now()
+				}
 			}
 
 			res := r.redisClient.XReadGroup(sub.Context(), &redis.XReadGroupArgs{
@@ -201,13 +197,14 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 			sl, err := res.Result()
 
 			if err != nil && !errors.Is(err, redis.Nil) {
-				r.options.logger.Errorf("Error reading from stream %s", err)
-
-				if !isTimeoutError(err) {
+				if sub.Context().Err() != nil {
 					return
 				}
 
-				sleepWithJitter(2 * time.Second)
+				// redis may be back at any time: a subscription only ends when
+				// it is stopped
+				r.options.logger.Errorf("Error reading from stream %s: %s", topic, err)
+				r.awaitRedis(sub.Context(), topic, groupID, position)
 
 				continue
 			}
@@ -216,7 +213,10 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 				continue
 			}
 
-			if err := r.processMessages(sl[0].Messages, sub, t, 2); err != nil {
+			msgs := sl[0].Messages
+			position = msgs[len(msgs)-1].ID
+
+			if err := r.processMessages(msgs, sub, t, 2); err != nil {
 				r.options.logger.Errorf("Error processing message %s", err)
 				//return
 				continue
@@ -225,6 +225,34 @@ func (r *broker) consume(t pubsub.Topic, sub pubsub.StoppableSubscription) error
 	}()
 
 	return nil
+}
+
+// createGroup creates a consumer group that reads what comes after the given
+// position, and its stream, unless they exist.
+func (r *broker) createGroup(ctx context.Context, topic, groupID, position string) error {
+	err := callWithRetry(func() error {
+		return r.redisClient.XGroupCreateMkStream(ctx, topic, groupID, position).Err()
+	}, 2)
+
+	if err != nil && !strings.HasPrefix(err.Error(), "BUSYGROUP") {
+		return err
+	}
+
+	return nil
+}
+
+// awaitRedis waits a little after an error and makes sure that the group exists,
+// as redis may come back without its data.
+func (r *broker) awaitRedis(ctx context.Context, topic, groupID, position string) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(jitter(2 * time.Second)):
+	}
+
+	if err := r.createGroup(ctx, topic, groupID, position); err != nil && ctx.Err() == nil {
+		r.options.logger.Errorf("Error creating group %s of stream %s: %s", groupID, topic, err)
+	}
 }
 
 // claimPending takes over and handles the messages of the group that any
